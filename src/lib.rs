@@ -140,6 +140,23 @@ pub struct Machine {
     pub reg_files: Vec<PathBuf>,
     /// .bat/.cmd/.ps1 files that set it: reported, never edited.
     pub scripts: Vec<PathBuf>,
+    /// Folders only administrators can change (Program Files). .reg files are edited only in here.
+    pub protected: Vec<PathBuf>,
+}
+
+/// `p` exists, no part of its path is a link, and it sits inside one of the admin-only `roots`.
+/// A file a normal user can swap or redirect is never written by this (administrator) tool.
+pub fn is_protected(p: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(c) = fs::canonicalize(p) else { return false };
+    let c = plain(&c);
+    if !eq_path(&c, p) {
+        return false; // some part of the path is a link (or a short name): refuse
+    }
+    let low = PathBuf::from(c.to_string_lossy().to_ascii_lowercase());
+    roots.iter().any(|r| {
+        let r = PathBuf::from(canon(r).to_string_lossy().to_ascii_lowercase());
+        low.starts_with(&r) && low != r
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,7 +299,15 @@ pub fn plan(m: &Machine, reg: &dyn Reg, pick: Option<&Path>) -> Result<Plan, Str
         }
         for path in &m.reg_files {
             if let Some((from, _)) = read_reg_file(path).ok().and_then(|(text, _)| fix_reg_text(&text, &want)) {
-                steps.push(Step::FixRegFile { path: path.clone(), from, to: want.clone() });
+                if is_protected(path, &m.protected) {
+                    steps.push(Step::FixRegFile { path: path.clone(), from, to: want.clone() });
+                } else {
+                    notes.push(format!(
+                        "{} sets ISTA's data path to {from} and can undo this fix when it is imported. It is in a folder \
+                         other users can change, so the tool does not edit it: change that value to {want} yourself, or delete the file.",
+                        path.display()
+                    ));
+                }
             }
         }
         for s in &m.scripts {
@@ -453,7 +478,7 @@ pub fn find_files(roots: &[(PathBuf, usize)], exts: &[&str], max: usize) -> Vec<
 // ---------- apply / undo ----------
 
 /// Run the steps; each one is recorded as soon as it is done, so undo works after a half run.
-pub fn apply(plan: &Plan, reg: &mut dyn Reg, state: &mut dyn State) -> io::Result<()> {
+pub fn apply(plan: &Plan, reg: &mut dyn Reg, state: &mut dyn State, protected: &[PathBuf]) -> io::Result<()> {
     for step in &plan.steps {
         let line = match step {
             Step::SetIsta { view, from, to } => {
@@ -462,6 +487,9 @@ pub fn apply(plan: &Plan, reg: &mut dyn Reg, state: &mut dyn State) -> io::Resul
                 format!("reg\t{}\t{old}", view.tag())
             }
             Step::FixRegFile { path, to, .. } => {
+                if !is_protected(path, protected) {
+                    return Err(io::Error::other(format!("{} is no longer in a protected folder", path.display())));
+                }
                 let (text, enc) = read_reg_file(path)?;
                 let (_, fixed) = fix_reg_text(&text, to)
                     .ok_or_else(|| io::Error::other(format!("{} changed while running", path.display())))?;
@@ -512,7 +540,7 @@ fn is_reg_path(p: &Path) -> bool {
 
 /// Put everything back in reverse order. The whole record is checked first; anything this tool could not
 /// have written stops the undo before it changes a thing. Only a link is ever removed, never a real folder.
-pub fn undo(reg: &mut dyn Reg, state: &mut dyn State, esys_dir: &Path) -> io::Result<Vec<String>> {
+pub fn undo(reg: &mut dyn Reg, state: &mut dyn State, esys_dir: &Path, protected: &[PathBuf]) -> io::Result<Vec<String>> {
     let text = state.load()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to undo"))?;
     let lines: Vec<Vec<&str>> =
         text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split('\t').collect()).collect();
@@ -522,7 +550,11 @@ pub fn undo(reg: &mut dyn Reg, state: &mut dyn State, esys_dir: &Path) -> io::Re
             ["reg", v] => old_value(v), // 1.0.x record: 64-bit view
             ["reg", view, v] => View::from_tag(view).is_some() && old_value(v),
             ["regfile", path, backup] => {
-                is_reg_path(Path::new(path)) && allowed(Path::new(path), Path::new(backup), ".before_share")
+                let (path, backup) = (Path::new(path), Path::new(backup));
+                is_reg_path(path)
+                    && allowed(path, backup, ".before_share")
+                    && is_protected(backup, protected)
+                    && (!path.exists() || is_protected(path, protected))
             }
             ["link", at] => eq_path(Path::new(at), esys_dir),
             ["moved", from, to] => {
@@ -667,6 +699,7 @@ mod tests {
             extra: vec![],
             reg_files: vec![],
             scripts: vec![],
+            protected: vec![root.join("ISTA")],
         };
         World { state: Mem::default(), _t: t, root, m }
     }
@@ -694,10 +727,10 @@ mod tests {
             vec![Step::SetIsta { view: View::R64, from: Some(r"..\..\..\PSdZ\data_swi".into()), to: want.clone() }]
         );
         assert!(p.notes.is_empty(), "{:?}", p.notes);
-        apply(&p, &mut reg, &mut w.state).unwrap();
+        apply(&p, &mut reg, &mut w.state, &w.m.protected).unwrap();
         assert_eq!(reg.val(View::R64).as_deref(), Some(want.as_str()));
         assert!(plan(&w.m, &reg, None).unwrap().steps.is_empty(), "second run has nothing to do");
-        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        undo(&mut reg, &mut w.state, &w.m.esys_dir, &w.m.protected).unwrap();
         assert_eq!(reg.val(View::R64).as_deref(), Some(r"..\..\..\PSdZ\data_swi"));
         assert!(w.state.0.is_none());
     }
@@ -710,9 +743,9 @@ mod tests {
         reg.keys.insert("32", None);
         let p = plan(&w.m, &reg, None).unwrap();
         assert_eq!(p.steps.iter().filter(|s| matches!(s, Step::SetIsta { .. })).count(), 2);
-        apply(&p, &mut reg, &mut w.state).unwrap();
+        apply(&p, &mut reg, &mut w.state, &w.m.protected).unwrap();
         assert_eq!(reg.val(View::R32).as_deref(), Some(ISTA_DEFAULT));
-        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        undo(&mut reg, &mut w.state, &w.m.esys_dir, &w.m.protected).unwrap();
         assert_eq!(reg.val(View::R32), None);
         assert_eq!(reg.val(View::R64).as_deref(), Some(r"..\..\..\PSdZ\data_swi"));
     }
@@ -726,10 +759,10 @@ mod tests {
         let p = plan(&w.m, &reg, None).unwrap();
         assert_eq!(p.steps[0], Step::SetIsta { view: View::R64, from: None, to: ISTA_DEFAULT.into() });
         assert!(matches!(&p.steps[1], Step::Link { at, .. } if at == &w.m.esys_dir));
-        apply(&p, &mut reg, &mut w.state).unwrap();
+        apply(&p, &mut reg, &mut w.state, &w.m.protected).unwrap();
         assert!(is_link(&w.m.esys_dir));
         assert_eq!(sdp_version(&w.m.esys_dir).as_deref(), Some("4.61.30"));
-        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        undo(&mut reg, &mut w.state, &w.m.esys_dir, &w.m.protected).unwrap();
         assert_eq!(reg.val(View::R64), None);
         assert!(!w.m.esys_dir.exists());
         assert!(ip.join(r"swe\swfl\f0.bin").is_file(), "undo must never touch the data");
@@ -743,10 +776,10 @@ mod tests {
         let mut reg = FakeReg::with(View::R64, Some(ISTA_DEFAULT));
         let p = plan(&w.m, &reg, None).unwrap();
         assert_eq!(p.steps.len(), 2, "{:?}", p.steps);
-        apply(&p, &mut reg, &mut w.state).unwrap();
+        apply(&p, &mut reg, &mut w.state, &w.m.protected).unwrap();
         let aside = w.root.join(r"Data\psdzdata_before_share");
         assert!(aside.join("SDP 4.61.30.ver").is_file());
-        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        undo(&mut reg, &mut w.state, &w.m.esys_dir, &w.m.protected).unwrap();
         assert!(!is_link(&w.m.esys_dir) && w.m.esys_dir.join(r"swe\swfl\f0.bin").is_file());
         assert!(!aside.exists());
     }
@@ -814,7 +847,7 @@ mod tests {
         let want = w.root.join("Data").to_string_lossy().into_owned();
         assert!(matches!(&p.steps[0], Step::SetIsta { to, .. } if to == &want));
         assert!(matches!(&p.steps[1], Step::Link { at, .. } if at == &w.m.esys_dir));
-        apply(&p, &mut reg, &mut w.state).unwrap();
+        apply(&p, &mut reg, &mut w.state, &w.m.protected).unwrap();
         assert!(w.root.join(r"Data\psdzdata\mainseries").is_dir());
         // ...but never over another full pack in C:\Data\psdzdata.
         let w2 = world("4.61.30.1");
@@ -845,31 +878,35 @@ mod tests {
     fn reg_files_utf16_and_ansi_round_trip_and_undo() {
         let mut w = world("4.61.30.1");
         pack(&ista_pack(&w), "4.61.30", true);
-        let u16file = w.root.join("ista settings.reg");
+        let u16file = w.root.join(r"ISTA\ista settings.reg");
         fs::write(&u16file, encode(REG16, Enc::Utf16)).unwrap();
-        let ansi = w.root.join("old.reg");
+        let ansi = w.root.join(r"ISTA\old.reg");
+        let outside = w.root.join("desktop.reg");
+        fs::write(&outside, encode(REG16, Enc::Utf16)).unwrap();
         let ansi_text = REG16.replace("Windows Registry Editor Version 5.00", "REGEDIT4\r\n; caf\u{e9}");
         let ansi_bytes = encode(&ansi_text, Enc::Latin1);
         assert!(std::str::from_utf8(&ansi_bytes).is_err(), "really not UTF-8");
         fs::write(&ansi, &ansi_bytes).unwrap();
-        let found = find_files(&[(w.root.clone(), 1)], &["reg"], 10_000);
-        assert_eq!(found.len(), 2, "{found:?}");
+        let found = find_files(&[(w.root.clone(), 2)], &["reg"], 10_000);
+        assert_eq!(found.len(), 3, "{found:?}");
         w.m.reg_files = found;
         let mut reg = FakeReg::with(View::R64, Some(ISTA_DEFAULT));
         let p = plan(&w.m, &reg, None).unwrap();
         assert_eq!(p.steps.iter().filter(|s| matches!(s, Step::FixRegFile { .. })).count(), 2, "{:?}", p.steps);
-        apply(&p, &mut reg, &mut w.state).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("desktop.reg") && n.contains("does not edit")), "{:?}", p.notes);
+        apply(&p, &mut reg, &mut w.state, &w.m.protected).unwrap();
         let (t16, e16) = read_reg_file(&u16file).unwrap();
         assert_eq!(e16, Enc::Utf16);
         assert!(t16.contains(r#""BMW.Rheingold.Programming.PsdzDataPath"="..\\..\\..\\PSdZ\\data""#));
         let (ta, ea) = read_reg_file(&ansi).unwrap();
         assert_eq!(ea, Enc::Latin1);
         assert!(ta.contains("caf\u{e9}") && ta.contains(r#"PSdZ\\data""#));
-        assert!(w.root.join("ista settings.reg.before_share").is_file());
-        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        assert!(w.root.join(r"ISTA\ista settings.reg.before_share").is_file());
+        assert_eq!(fs::read(&outside).unwrap(), encode(REG16, Enc::Utf16), "file outside Program Files untouched");
+        undo(&mut reg, &mut w.state, &w.m.esys_dir, &w.m.protected).unwrap();
         assert_eq!(fs::read(&u16file).unwrap(), encode(REG16, Enc::Utf16));
         assert_eq!(fs::read(&ansi).unwrap(), ansi_bytes);
-        assert!(!w.root.join("ista settings.reg.before_share").exists());
+        assert!(!w.root.join(r"ISTA\ista settings.reg.before_share").exists());
     }
 
     #[test]
@@ -897,13 +934,39 @@ mod tests {
             format!("regfile\t{}\t{}\n", w.root.join("a.reg").display(), w.root.join("evil.reg").display()),
             format!("regfile\t{}\t{}\n", w.root.join("a.exe").display(), w.root.join("a.exe.before_share").display()),
             "reg\t16\t=x\n".to_string(),
+            {
+                // Right names, but outside the protected folder: a user could have planted both files.
+                let t = w.root.join("user.reg");
+                fs::write(&t, "x").unwrap();
+                fs::write(w.root.join("user.reg.before_share"), "y").unwrap();
+                format!("regfile\t{}\t{}\n", t.display(), w.root.join("user.reg.before_share").display())
+            },
             "run\tcalc.exe\n".to_string(),
         ] {
             let mut st = Mem(Some(bad.clone()));
-            assert!(undo(&mut reg, &mut st, &w.m.esys_dir).is_err(), "accepted: {bad}");
+            assert!(undo(&mut reg, &mut st, &w.m.esys_dir, &w.m.protected).is_err(), "accepted: {bad}");
             assert_eq!(reg.val(View::R64).as_deref(), Some("keep"), "reg touched by: {bad}");
             assert!(victim.is_dir() && st.0.is_some());
         }
+    }
+
+    #[test]
+    fn protected_means_inside_and_no_links() {
+        let w = world("4.61.30.1");
+        let ista = w.m.ista.as_ref().unwrap().dir.clone();
+        let inside = ista.join("a.reg");
+        fs::write(&inside, "x").unwrap();
+        assert!(is_protected(&inside, &w.m.protected));
+        let out = w.root.join("b.reg");
+        fs::write(&out, "x").unwrap();
+        assert!(!is_protected(&out, &w.m.protected));
+        assert!(!is_protected(&ista, &w.m.protected), "the root itself is not a file inside it");
+        // A junction inside the protected folder that points outside is refused.
+        let away = w.root.join("away");
+        fs::create_dir_all(&away).unwrap();
+        fs::write(away.join("c.reg"), "x").unwrap();
+        junction::create(&away, ista.join("j")).unwrap();
+        assert!(!is_protected(&ista.join(r"j\c.reg"), &w.m.protected));
     }
 
     #[test]
@@ -911,7 +974,7 @@ mod tests {
         let w = world("4.61.30.1");
         let mut reg = FakeReg::with(View::R64, Some("new"));
         let mut st = Mem(Some("reg\t=old\n".into()));
-        undo(&mut reg, &mut st, &w.m.esys_dir).unwrap();
+        undo(&mut reg, &mut st, &w.m.esys_dir, &w.m.protected).unwrap();
         assert_eq!(reg.val(View::R64).as_deref(), Some("old"));
     }
 }

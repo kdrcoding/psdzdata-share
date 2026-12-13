@@ -181,6 +181,19 @@ fn search_roots(ista: Option<&Ista>, drives: &[PathBuf]) -> Vec<(PathBuf, usize)
     roots
 }
 
+/// Admin-only folders: Program Files (both). .reg files are edited only in here.
+fn protected_roots() -> Vec<PathBuf> {
+    if let Some(s) = sandbox() {
+        return vec![s.join("ISTA")];
+    }
+    ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain([PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\Program Files (x86)")])
+        .collect()
+}
+
 fn machine() -> Machine {
     let drives = if sandbox().is_some() { vec![] } else { drives() };
     let ista = find_ista(&drives);
@@ -195,12 +208,13 @@ fn machine() -> Machine {
             extra: vec![],
             reg_files,
             scripts,
+            protected: protected_roots(),
         };
     }
     let esys_installed = drives.iter().any(|d| has_esys(&d.join(r"EC-Apps\ESG")) || has_esys(&d.join("EC-Apps")));
     let mut extra = vec![PathBuf::from(r"C:\EC-Apps\ESG\Data\psdzdata")];
     extra.extend(drives.iter().filter(|d| !d.starts_with("C:")).map(|d| d.join(r"Data\psdzdata")));
-    Machine { ista, esys_dir: PathBuf::from(r"C:\Data\psdzdata"), esys_installed, extra, reg_files, scripts }
+    Machine { ista, esys_dir: PathBuf::from(r"C:\Data\psdzdata"), esys_installed, extra, reg_files, scripts, protected: protected_roots() }
 }
 
 fn running() -> Vec<String> {
@@ -318,7 +332,7 @@ fn run(args: &[String]) -> Result<(), String> {
             return Err("Nothing changed.".into());
         }
         let esys_dir = if let Some(s) = sandbox() { s.join(r"Data\psdzdata") } else { PathBuf::from(r"C:\Data\psdzdata") };
-        for line in undo(&mut reg, &mut state, &esys_dir).map_err(|e| format!("Undo stopped: {e}"))? {
+        for line in undo(&mut reg, &mut state, &esys_dir, &protected_roots()).map_err(|e| format!("Undo stopped: {e}"))? {
             println!("  done: {line}");
         }
         println!("\nAll back as before.");
@@ -376,7 +390,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if !yes && !ask("\nDo it? Type Y and press Enter:") {
         return Err("Nothing changed.".into());
     }
-    apply(&p, &mut reg, &mut state).map_err(|e| format!("Stopped: {e}. Run the tool again and type U to put back what was done."))?;
+    apply(&p, &mut reg, &mut state, &m.protected).map_err(|e| format!("Stopped: {e}. Run the tool again and type U to put back what was done."))?;
     println!("\nDone. Start ISTA, then check Administration > Programming data.");
     Ok(())
 }
