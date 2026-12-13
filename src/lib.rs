@@ -2,6 +2,8 @@
 //! both views, and every .reg file that would set it back), give E-Sys a C:\Data\psdzdata link when needed,
 //! and undo all of it from one admin-only record. PSdZData itself is never copied, moved or deleted.
 
+pub mod ui;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

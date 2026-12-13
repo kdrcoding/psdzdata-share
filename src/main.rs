@@ -1,3 +1,6 @@
+#![windows_subsystem = "windows"] // a window app; the command line (--scan, --yes, --undo) still prints when piped
+
+use psdzdata_share::ui::{App, Backend, Scan};
 use psdzdata_share::*;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -331,8 +334,7 @@ fn run(args: &[String]) -> Result<(), String> {
         if !yes && !ask("Put ISTA and E-Sys back as they were? Type Y and press Enter:") {
             return Err("Nothing changed.".into());
         }
-        let esys_dir = if let Some(s) = sandbox() { s.join(r"Data\psdzdata") } else { PathBuf::from(r"C:\Data\psdzdata") };
-        for line in undo(&mut reg, &mut state, &esys_dir, &protected_roots()).map_err(|e| format!("Undo stopped: {e}"))? {
+        for line in undo(&mut reg, &mut state, &esys_dir(), &protected_roots()).map_err(|e| format!("Undo stopped: {e}"))? {
             println!("  done: {line}");
         }
         println!("\nAll back as before.");
@@ -395,8 +397,68 @@ fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+struct RealBackend;
+
+fn esys_dir() -> PathBuf {
+    sandbox().map(|s| s.join(r"Data\psdzdata")).unwrap_or_else(|| PathBuf::from(r"C:\Data\psdzdata"))
+}
+
+impl Backend for RealBackend {
+    fn scan(&self) -> Scan {
+        let machine = machine();
+        let config_default = machine.ista.as_ref().and_then(|i| config_default(&i.dir)).map(|(_, v)| v);
+        Scan { machine, config_default }
+    }
+    fn plan(&self, m: &Machine, pick: Option<&Path>) -> Result<Plan, String> {
+        plan(m, &RealReg, pick)
+    }
+    fn apply(&self, m: &Machine, p: &Plan) -> Result<(), String> {
+        apply(p, &mut RealReg, &mut RegState, &m.protected).map_err(|e| e.to_string())
+    }
+    fn undo(&self) -> Result<Vec<String>, String> {
+        undo(&mut RealReg, &mut RegState, &esys_dir(), &protected_roots()).map_err(|e| e.to_string())
+    }
+    fn has_undo(&self) -> bool {
+        RegState.load().map(|s| s.is_some()).unwrap_or(false)
+    }
+    fn running(&self) -> Vec<String> {
+        running()
+    }
+    fn pick_folder(&self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Choose the PSdZData folder (psdzdata, or the folder that holds it)")
+            .pick_folder()
+    }
+}
+
+fn window() -> ExitCode {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("PSdZData Share")
+            .with_inner_size([820.0, 680.0])
+            .with_min_inner_size([640.0, 480.0]),
+        ..Default::default()
+    };
+    match eframe::run_native("PSdZData Share", options, Box::new(|_| Ok(Box::new(App::new(std::sync::Arc::new(RealBackend)))))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return window();
+    }
+    // A window app has no console of its own: print into the one it was started from.
+    // Only when output is not already going to a file or pipe.
+    unsafe {
+        use windows_sys::Win32::System::Console::*;
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "psdzdata-share [--scan] [--yes] [--undo] [--data <folder>]\n  --scan          show what would change, change nothing\n  --yes           no questions (uses the first full PSdZData found)\n  --undo          put everything back\n  --data <folder> use this PSdZData folder"
