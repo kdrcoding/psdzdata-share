@@ -1,5 +1,6 @@
-//! One PSdZData for E-Sys and ISTA: find the full pack, point ISTA's programming data path at it,
-//! give E-Sys a C:\Data\psdzdata link when it has none, and undo all of it from one state file.
+//! One PSdZData for E-Sys and ISTA: pick the full pack, point ISTA's programming data path at it (registry,
+//! both views, and every .reg file that would set it back), give E-Sys a C:\Data\psdzdata link when needed,
+//! and undo all of it from one admin-only record. PSdZData itself is never copied, moved or deleted.
 
 use std::fs;
 use std::io;
@@ -10,10 +11,43 @@ pub const VALUE: &str = "BMW.Rheingold.Programming.PsdzDataPath";
 /// ISTA's own default, relative to ISTA\TesterGUI\bin\Release: ISTA\PSdZ\data.
 pub const ISTA_DEFAULT: &str = r"..\..\..\PSdZ\data";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    R64,
+    R32,
+}
+
+impl View {
+    pub fn tag(self) -> &'static str {
+        match self {
+            View::R64 => "64",
+            View::R32 => "32",
+        }
+    }
+    fn from_tag(s: &str) -> Option<View> {
+        match s {
+            "64" => Some(View::R64),
+            "32" => Some(View::R32),
+            _ => None,
+        }
+    }
+}
+
+/// ISTA's Rheingold key, in the 64-bit and the 32-bit registry view.
 pub trait Reg {
-    fn get(&self) -> io::Result<Option<String>>;
-    fn set(&mut self, value: &str) -> io::Result<()>;
-    fn delete(&mut self) -> io::Result<()>;
+    /// The views that already have the Rheingold key (empty when ISTA never made one).
+    fn views(&self) -> Vec<View>;
+    fn get(&self, view: View) -> io::Result<Option<String>>;
+    fn set(&mut self, view: View, value: &str) -> io::Result<()>;
+    fn delete(&mut self, view: View) -> io::Result<()>;
+}
+
+/// Where the undo record lives. The real tool keeps it in HKLM (only administrators can write there),
+/// never in a file a normal user could plant.
+pub trait State {
+    fn load(&self) -> io::Result<Option<String>>;
+    fn save(&mut self, text: &str) -> io::Result<()>;
+    fn clear(&mut self) -> io::Result<()>;
 }
 
 #[derive(Debug, Clone)]
@@ -32,11 +66,16 @@ pub fn inspect(dir: &Path) -> Option<Data> {
     }
     Some(Data {
         dir: dir.to_path_buf(),
-        real: plain(&fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())),
+        real: canon(dir),
         version: sdp_version(dir),
         full: has_flash(dir),
         link: is_link(dir),
     })
+}
+
+/// What a person picked: the psdzdata folder itself, or the folder that holds it.
+pub fn inspect_pick(p: &Path) -> Option<Data> {
+    inspect(p).or_else(|| inspect(&p.join("psdzdata")))
 }
 
 /// "4.61.30" from the "SDP 4.61.30.ver" file.
@@ -72,9 +111,16 @@ pub fn plain(p: &Path) -> PathBuf {
     }
 }
 
+fn canon(p: &Path) -> PathBuf {
+    plain(&fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
 fn same(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| plain(&fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     canon(a).to_string_lossy().eq_ignore_ascii_case(&canon(b).to_string_lossy())
+}
+
+fn named_psdzdata(p: &Path) -> bool {
+    p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("psdzdata")).unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -88,13 +134,18 @@ pub struct Machine {
     /// Where E-Sys looks: C:\Data\psdzdata.
     pub esys_dir: PathBuf,
     pub esys_installed: bool,
-    /// Other places a full pack may sit (other drives).
+    /// Other places a full pack may sit (other internal drives).
     pub extra: Vec<PathBuf>,
+    /// .reg files that set ISTA's data path (found by find_files).
+    pub reg_files: Vec<PathBuf>,
+    /// .bat/.cmd/.ps1 files that set it: reported, never edited.
+    pub scripts: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    SetIsta { from: Option<String>, to: String },
+    SetIsta { view: View, from: Option<String>, to: String },
+    FixRegFile { path: PathBuf, from: String, to: String },
     MoveAside { from: PathBuf, to: PathBuf },
     Link { at: PathBuf, to: PathBuf },
 }
@@ -117,40 +168,129 @@ pub fn candidates(m: &Machine) -> Vec<PathBuf> {
     v
 }
 
+/// Every full pack found, best first (a real folder before a link to it), each real folder once.
+pub fn all_full(m: &Machine) -> Vec<Data> {
+    let mut found: Vec<Data> = candidates(m).iter().filter_map(|p| inspect(p)).filter(|d| d.full).collect();
+    found.sort_by_key(|d| d.link); // stable: keeps place order within real folders and within links
+    let mut out: Vec<Data> = Vec::new();
+    for d in found {
+        if !out.iter().any(|o| o.real.to_string_lossy().eq_ignore_ascii_case(&d.real.to_string_lossy())) {
+            out.push(d);
+        }
+    }
+    out
+}
+
 fn major_minor(v: &str) -> String {
     v.split('.').take(2).collect::<Vec<_>>().join(".")
 }
 
-pub fn plan(m: &Machine, reg: &dyn Reg) -> Result<Plan, String> {
-    let looked = candidates(m);
-    let found: Vec<Data> = looked.iter().filter_map(|p| inspect(p)).filter(|d| d.full).collect();
-    // A real folder beats a link to it; earlier places beat later ones.
-    let data = found
-        .iter()
-        .find(|d| !d.link)
-        .or(found.first())
-        .cloned()
-        .ok_or_else(|| {
-            let list: Vec<String> = looked.iter().map(|p| format!("  {}", p.display())).collect();
-            format!("No full PSdZData found (a full pack has flash files in swe\\swfl). Looked in:\n{}", list.join("\n"))
-        })?;
+/// psdzdata -> psdzdata_before_share (then _2, _3 ...): never overwrite anything.
+fn aside_name(p: &Path) -> PathBuf {
+    let base = format!("{}_before_share", p.file_name().unwrap_or_default().to_string_lossy());
+    numbered(p, &base)
+}
+
+fn reg_backup_name(p: &Path) -> PathBuf {
+    let base = format!("{}.before_share", p.file_name().unwrap_or_default().to_string_lossy());
+    numbered(p, &base)
+}
+
+fn numbered(p: &Path, base: &str) -> PathBuf {
+    let mut n = 1;
+    loop {
+        let name = if n == 1 { base.to_string() } else { format!("{base}_{n}") };
+        let cand = p.with_file_name(name);
+        if fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// The plan for this machine. `pick` is the folder the person chose; None = the best full pack found.
+pub fn plan(m: &Machine, reg: &dyn Reg, pick: Option<&Path>) -> Result<Plan, String> {
+    let data = match pick {
+        Some(p) => {
+            let d = inspect_pick(p).ok_or_else(|| {
+                format!("{} is not a PSdZData folder (it has no mainseries folder).", p.display())
+            })?;
+            if !d.full {
+                return Err(format!(
+                    "{} is a lite PSdZData (no flash files in swe\\swfl). ISTA and E-Sys need the full pack to program.",
+                    d.dir.display()
+                ));
+            }
+            d
+        }
+        None => all_full(m).into_iter().next().ok_or_else(|| {
+            let list: Vec<String> = candidates(m).iter().map(|p| format!("  {}", p.display())).collect();
+            format!(
+                "No full PSdZData found (a full pack has flash files in swe\\swfl). Looked in:\n{}",
+                list.join("\n")
+            )
+        })?,
+    };
 
     let mut steps = Vec::new();
     let mut notes = Vec::new();
-    let mut ista_now = None;
+    let esys = &m.esys_dir;
+    let esys_is_data = same(esys, &data.real);
+    let esys_full_other = !esys_is_data && inspect(esys).map(|d| d.full).unwrap_or(false);
 
+    // ISTA (PSdZ) wants the folder that holds a folder named exactly "psdzdata".
+    let mut need_esys_link = false;
+    let holder = if named_psdzdata(&data.real) {
+        data.real.parent().map(Path::to_path_buf)
+    } else if named_psdzdata(&data.dir) {
+        data.dir.parent().map(Path::to_path_buf)
+    } else if esys_is_data {
+        esys.parent().map(Path::to_path_buf)
+    } else if esys_full_other {
+        return Err(format!(
+            "ISTA needs the data in a folder named psdzdata, and {} already holds another full PSdZData. \
+             Rename {} to psdzdata, or pick {}.",
+            esys.display(),
+            data.dir.display(),
+            esys.display()
+        ));
+    } else {
+        need_esys_link = true;
+        esys.parent().map(Path::to_path_buf)
+    }
+    .unwrap_or_default();
+
+    let mut ista_now = None;
     if let Some(ista) = &m.ista {
-        let now = reg.get().map_err(|e| format!("Cannot read ISTA's setting: {e}"))?;
-        let parent = data.real.parent().map(Path::to_path_buf).unwrap_or_default();
-        let want = if same(&parent, &ista.dir.join(r"PSdZ\data")) {
+        let want = if same(&holder, &ista.dir.join(r"PSdZ\data")) {
             ISTA_DEFAULT.to_string()
         } else {
-            parent.to_string_lossy().into_owned()
+            holder.to_string_lossy().into_owned()
         };
-        if now.as_deref().map(|n| n.eq_ignore_ascii_case(&want)) != Some(true) {
-            steps.push(Step::SetIsta { from: now.clone(), to: want });
+        let mut views = reg.views();
+        if views.is_empty() {
+            views.push(View::R64);
         }
-        ista_now = now;
+        for (i, view) in views.into_iter().enumerate() {
+            let now = reg.get(view).map_err(|e| format!("Cannot read ISTA's setting: {e}"))?;
+            if i == 0 {
+                ista_now = now.clone();
+            }
+            if now.as_deref().map(|n| n.eq_ignore_ascii_case(&want)) != Some(true) {
+                steps.push(Step::SetIsta { view, from: now, to: want.clone() });
+            }
+        }
+        for path in &m.reg_files {
+            if let Some((from, _)) = read_reg_file(path).ok().and_then(|(text, _)| fix_reg_text(&text, &want)) {
+                steps.push(Step::FixRegFile { path: path.clone(), from, to: want.clone() });
+            }
+        }
+        for s in &m.scripts {
+            notes.push(format!(
+                "{} also sets ISTA's data path and can undo this fix when it runs. Edit that line or do not run it.",
+                s.display()
+            ));
+        }
         if let (Some(iv), Some(dv)) = (&ista.version, &data.version) {
             if major_minor(iv) != major_minor(dv) {
                 notes.push(format!(
@@ -161,12 +301,11 @@ pub fn plan(m: &Machine, reg: &dyn Reg) -> Result<Plan, String> {
         }
     }
 
-    let esys = &m.esys_dir;
-    if same(esys, &data.real) {
+    if esys_is_data {
         // E-Sys already reads this pack.
-    } else if !m.esys_installed {
+    } else if !need_esys_link && !m.esys_installed {
         notes.push("E-Sys not found: no link made for E-Sys.".into());
-    } else if inspect(esys).map(|d| d.full).unwrap_or(false) {
+    } else if esys_full_other {
         notes.push(format!("E-Sys keeps its own full copy at {}: left as it is.", esys.display()));
     } else {
         if fs::symlink_metadata(esys).is_ok() {
@@ -178,35 +317,158 @@ pub fn plan(m: &Machine, reg: &dyn Reg) -> Result<Plan, String> {
     Ok(Plan { data, ista_now, steps, notes })
 }
 
-/// psdzdata -> psdzdata_before_share (then _2, _3 ...): never overwrite anything.
-fn aside_name(p: &Path) -> PathBuf {
-    let base = format!("{}_before_share", p.file_name().unwrap_or_default().to_string_lossy());
-    let mut n = 1;
-    loop {
-        let name = if n == 1 { base.clone() } else { format!("{base}_{n}") };
-        let cand = p.with_file_name(name);
-        if fs::symlink_metadata(&cand).is_err() {
-            return cand;
+// ---------- .reg files ----------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Enc {
+    Utf16,
+    Utf8 { bom: bool },
+    Latin1,
+}
+
+pub fn decode(bytes: &[u8]) -> (String, Enc) {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        return (String::from_utf16_lossy(&units), Enc::Utf16);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return (s.to_string(), Enc::Utf8 { bom: true });
         }
-        n += 1;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => (s.to_string(), Enc::Utf8 { bom: false }),
+        // ANSI .reg (REGEDIT4): keep every byte as it was.
+        Err(_) => (bytes.iter().map(|&b| b as char).collect(), Enc::Latin1),
     }
 }
 
-/// Where the undo record lives. The real tool keeps it in HKLM (only administrators can write there),
-/// never in a file a normal user could plant.
-pub trait State {
-    fn load(&self) -> io::Result<Option<String>>;
-    fn save(&mut self, text: &str) -> io::Result<()>;
-    fn clear(&mut self) -> io::Result<()>;
+pub fn encode(text: &str, enc: Enc) -> Vec<u8> {
+    match enc {
+        Enc::Utf16 => {
+            let mut out = vec![0xFF, 0xFE];
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        Enc::Utf8 { bom } => {
+            let mut out = if bom { vec![0xEF, 0xBB, 0xBF] } else { vec![] };
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        Enc::Latin1 => text.chars().map(|c| c as u32 as u8).collect(),
+    }
 }
+
+pub fn read_reg_file(p: &Path) -> io::Result<(String, Enc)> {
+    Ok(decode(&fs::read(p)?))
+}
+
+fn reg_unquote(s: &str) -> Option<String> {
+    let inner = s.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(chars.next()?);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn reg_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+/// In a .reg file's Rheingold section(s), set PsdzDataPath to `want`. Returns (old value, new text),
+/// or None when the file does not set it or already sets it to `want`.
+pub fn fix_reg_text(text: &str, want: &str) -> Option<(String, String)> {
+    let name = format!("\"{}\"", VALUE.to_ascii_lowercase());
+    let mut in_rheingold = false;
+    let mut old = None;
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with('[') {
+            let low = t.to_ascii_lowercase().replace(r"\wow6432node", "");
+            in_rheingold = !t.starts_with("[-") && low.ends_with(r"\software\bmwgroup\ispi\rheingold]");
+        } else if in_rheingold && t.to_ascii_lowercase().starts_with(&name) {
+            if let Some(v) = t[name.len()..].trim_start().strip_prefix('=').and_then(reg_unquote) {
+                if !v.eq_ignore_ascii_case(want) {
+                    let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                    out.push_str(&format!("\"{VALUE}\"={}{eol}", reg_quote(want)));
+                    old = Some(v);
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    old.map(|o| (o, out))
+}
+
+/// Files with one of `exts` under each root (to its depth) whose text names ISTA's data path setting.
+/// Links are not followed; the walk stops after `max` entries so a huge disk cannot hang it.
+pub fn find_files(roots: &[(PathBuf, usize)], exts: &[&str], max: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = roots.to_vec();
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > max {
+                return out;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth > 0 {
+                    stack.push((p, depth - 1));
+                }
+                continue;
+            }
+            let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if !exts.contains(&ext.as_str()) || e.metadata().map(|m| m.len() > 4 << 20).unwrap_or(true) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&p) {
+                if decode(&bytes).0.to_ascii_lowercase().contains(&VALUE.to_ascii_lowercase())
+                    && !out.iter().any(|o: &PathBuf| same(o, &p))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------- apply / undo ----------
 
 /// Run the steps; each one is recorded as soon as it is done, so undo works after a half run.
 pub fn apply(plan: &Plan, reg: &mut dyn Reg, state: &mut dyn State) -> io::Result<()> {
     for step in &plan.steps {
         let line = match step {
-            Step::SetIsta { from, to } => {
-                reg.set(to)?;
-                format!("reg\t{}", from.as_ref().map(|v| format!("={v}")).unwrap_or_else(|| "-".into()))
+            Step::SetIsta { view, from, to } => {
+                reg.set(*view, to)?;
+                let old = from.as_ref().map(|v| format!("={v}")).unwrap_or_else(|| "-".into());
+                format!("reg\t{}\t{old}", view.tag())
+            }
+            Step::FixRegFile { path, to, .. } => {
+                let (text, enc) = read_reg_file(path)?;
+                let (_, fixed) = fix_reg_text(&text, to)
+                    .ok_or_else(|| io::Error::other(format!("{} changed while running", path.display())))?;
+                let backup = reg_backup_name(path);
+                fs::copy(path, &backup)?;
+                fs::write(path, encode(&fixed, enc))?;
+                format!("regfile\t{}\t{}", path.display(), backup.display())
             }
             Step::MoveAside { from, to } => {
                 fs::rename(from, to)?;
@@ -228,17 +490,24 @@ pub fn apply(plan: &Plan, reg: &mut dyn Reg, state: &mut dyn State) -> io::Resul
     Ok(())
 }
 
-/// Only the paths this tool makes: the E-Sys folder itself and its _before_share names next to it.
-fn allowed(esys_dir: &Path, p: &Path, aside: bool) -> bool {
-    let eq = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
-    if !aside {
-        return eq(p, esys_dir);
-    }
-    let base = format!("{}_before_share", esys_dir.file_name().unwrap_or_default().to_string_lossy()).to_ascii_lowercase();
+fn eq_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// `p` sits next to `base` and is named `base` + `suffix` (or that plus _2, _3 ...), as this tool names it.
+fn allowed(base: &Path, p: &Path, suffix: &str) -> bool {
+    let want = format!("{}{suffix}", base.file_name().unwrap_or_default().to_string_lossy()).to_ascii_lowercase();
     let name = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-    let suffix_ok = name == base
-        || name.strip_prefix(&format!("{base}_")).map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false);
-    suffix_ok && p.parent().zip(esys_dir.parent()).map(|(a, b)| eq(a, b)).unwrap_or(false)
+    let name_ok = name == want
+        || name
+            .strip_prefix(&format!("{want}_"))
+            .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+    name_ok && p.parent().zip(base.parent()).map(|(a, b)| eq_path(a, b)).unwrap_or(false)
+}
+
+fn is_reg_path(p: &Path) -> bool {
+    p.extension().map(|x| x.eq_ignore_ascii_case("reg")).unwrap_or(false)
 }
 
 /// Put everything back in reverse order. The whole record is checked first; anything this tool could not
@@ -247,27 +516,52 @@ pub fn undo(reg: &mut dyn Reg, state: &mut dyn State, esys_dir: &Path) -> io::Re
     let text = state.load()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to undo"))?;
     let lines: Vec<Vec<&str>> =
         text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split('\t').collect()).collect();
+    let old_value = |v: &str| v == "-" || v.starts_with('=');
     for p in &lines {
         let ok = match p.as_slice() {
-            ["reg", v] => *v == "-" || v.starts_with('='),
-            ["link", at] => allowed(esys_dir, Path::new(at), false),
-            ["moved", from, to] => allowed(esys_dir, Path::new(from), false) && allowed(esys_dir, Path::new(to), true),
+            ["reg", v] => old_value(v), // 1.0.x record: 64-bit view
+            ["reg", view, v] => View::from_tag(view).is_some() && old_value(v),
+            ["regfile", path, backup] => {
+                is_reg_path(Path::new(path)) && allowed(Path::new(path), Path::new(backup), ".before_share")
+            }
+            ["link", at] => eq_path(Path::new(at), esys_dir),
+            ["moved", from, to] => {
+                eq_path(Path::new(from), esys_dir) && allowed(esys_dir, Path::new(to), "_before_share")
+            }
             _ => false,
         };
         if !ok {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("undo record not made by this tool: {}", p.join(" "))));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("undo record not made by this tool: {}", p.join(" ")),
+            ));
         }
     }
     let mut done = Vec::new();
     for p in lines.iter().rev() {
-        match p.as_slice() {
-            ["reg", "-"] => {
-                reg.delete()?;
-                done.push("ISTA setting removed (it had none before).".into());
+        let (view, v) = match p.as_slice() {
+            ["reg", v] => (Some(View::R64), Some(*v)),
+            ["reg", view, v] => (View::from_tag(view), Some(*v)),
+            _ => (None, None),
+        };
+        if let (Some(view), Some(v)) = (view, v) {
+            if v == "-" {
+                reg.delete(view)?;
+                done.push(format!("ISTA setting ({}-bit) removed, it had none before.", view.tag()));
+            } else {
+                reg.set(view, &v[1..])?;
+                done.push(format!("ISTA setting ({}-bit) back to {}", view.tag(), &v[1..]));
             }
-            ["reg", v] => {
-                reg.set(&v[1..])?;
-                done.push(format!("ISTA setting back to {}", &v[1..]));
+            continue;
+        }
+        match p.as_slice() {
+            ["regfile", path, backup] => {
+                let (path, backup) = (Path::new(path), Path::new(backup));
+                if backup.is_file() {
+                    fs::copy(backup, path)?;
+                    fs::remove_file(backup)?;
+                    done.push(format!("File back as it was: {}", path.display()));
+                }
             }
             ["link", at] => {
                 let at = Path::new(at);
@@ -289,24 +583,59 @@ pub fn undo(reg: &mut dyn Reg, state: &mut dyn State, esys_dir: &Path) -> io::Re
     state.clear()?;
     Ok(done)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[derive(Default)]
-    struct FakeReg(Option<String>);
+    struct FakeReg {
+        keys: HashMap<&'static str, Option<String>>, // view tag -> value; key absent = no Rheingold key
+    }
+    impl FakeReg {
+        fn with(view: View, v: Option<&str>) -> Self {
+            let mut r = FakeReg::default();
+            r.keys.insert(view.tag(), v.map(String::from));
+            r
+        }
+        fn val(&self, view: View) -> Option<String> {
+            self.keys.get(view.tag()).cloned().flatten()
+        }
+    }
     impl Reg for FakeReg {
-        fn get(&self) -> io::Result<Option<String>> { Ok(self.0.clone()) }
-        fn set(&mut self, v: &str) -> io::Result<()> { self.0 = Some(v.into()); Ok(()) }
-        fn delete(&mut self) -> io::Result<()> { self.0 = None; Ok(()) }
+        fn views(&self) -> Vec<View> {
+            [View::R64, View::R32].into_iter().filter(|v| self.keys.contains_key(v.tag())).collect()
+        }
+        fn get(&self, v: View) -> io::Result<Option<String>> {
+            Ok(self.val(v))
+        }
+        fn set(&mut self, v: View, value: &str) -> io::Result<()> {
+            self.keys.insert(v.tag(), Some(value.into()));
+            Ok(())
+        }
+        fn delete(&mut self, v: View) -> io::Result<()> {
+            if let Some(x) = self.keys.get_mut(v.tag()) {
+                *x = None;
+            }
+            Ok(())
+        }
     }
 
     #[derive(Default)]
     struct Mem(Option<String>);
     impl State for Mem {
-        fn load(&self) -> io::Result<Option<String>> { Ok(self.0.clone()) }
-        fn save(&mut self, t: &str) -> io::Result<()> { self.0 = Some(t.into()); Ok(()) }
-        fn clear(&mut self) -> io::Result<()> { self.0 = None; Ok(()) }
+        fn load(&self) -> io::Result<Option<String>> {
+            Ok(self.0.clone())
+        }
+        fn save(&mut self, t: &str) -> io::Result<()> {
+            self.0 = Some(t.into());
+            Ok(())
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            self.0 = None;
+            Ok(())
+        }
     }
 
     fn pack(dir: &Path, version: &str, full: bool) {
@@ -319,7 +648,12 @@ mod tests {
         }
     }
 
-    struct World { _t: tempfile::TempDir, root: PathBuf, m: Machine, state: Mem }
+    struct World {
+        _t: tempfile::TempDir,
+        root: PathBuf,
+        m: Machine,
+        state: Mem,
+    }
 
     fn world(ista_version: &str) -> World {
         let t = tempfile::tempdir().unwrap();
@@ -331,8 +665,14 @@ mod tests {
             esys_dir: root.join(r"Data\psdzdata"),
             esys_installed: true,
             extra: vec![],
+            reg_files: vec![],
+            scripts: vec![],
         };
         World { state: Mem::default(), _t: t, root, m }
+    }
+
+    fn ista_pack(w: &World) -> PathBuf {
+        w.m.ista.as_ref().unwrap().dir.join(r"PSdZ\data\psdzdata")
     }
 
     #[test]
@@ -346,47 +686,63 @@ mod tests {
     fn data_in_c_data_points_ista_there_and_undo_restores() {
         let mut w = world("4.61.30.33973");
         pack(&w.m.esys_dir, "4.61.30", true);
-        let mut reg = FakeReg(Some(r"..\..\..\PSdZ\data_swi".into()));
-        let p = plan(&w.m, &reg).unwrap();
+        let mut reg = FakeReg::with(View::R64, Some(r"..\..\..\PSdZ\data_swi"));
+        let p = plan(&w.m, &reg, None).unwrap();
         let want = w.root.join("Data").to_string_lossy().into_owned();
-        assert_eq!(p.steps, vec![Step::SetIsta { from: reg.0.clone(), to: want.clone() }]);
+        assert_eq!(
+            p.steps,
+            vec![Step::SetIsta { view: View::R64, from: Some(r"..\..\..\PSdZ\data_swi".into()), to: want.clone() }]
+        );
         assert!(p.notes.is_empty(), "{:?}", p.notes);
         apply(&p, &mut reg, &mut w.state).unwrap();
-        assert_eq!(reg.0.as_deref(), Some(want.as_str()));
-        // Second run: nothing left to do.
-        assert!(plan(&w.m, &reg).unwrap().steps.is_empty());
+        assert_eq!(reg.val(View::R64).as_deref(), Some(want.as_str()));
+        assert!(plan(&w.m, &reg, None).unwrap().steps.is_empty(), "second run has nothing to do");
         undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
-        assert_eq!(reg.0.as_deref(), Some(r"..\..\..\PSdZ\data_swi"));
+        assert_eq!(reg.val(View::R64).as_deref(), Some(r"..\..\..\PSdZ\data_swi"));
         assert!(w.state.0.is_none());
+    }
+
+    #[test]
+    fn both_registry_views_are_set_and_restored() {
+        let mut w = world("4.61.30.1");
+        pack(&ista_pack(&w), "4.61.30", true);
+        let mut reg = FakeReg::with(View::R64, Some(r"..\..\..\PSdZ\data_swi"));
+        reg.keys.insert("32", None);
+        let p = plan(&w.m, &reg, None).unwrap();
+        assert_eq!(p.steps.iter().filter(|s| matches!(s, Step::SetIsta { .. })).count(), 2);
+        apply(&p, &mut reg, &mut w.state).unwrap();
+        assert_eq!(reg.val(View::R32).as_deref(), Some(ISTA_DEFAULT));
+        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        assert_eq!(reg.val(View::R32), None);
+        assert_eq!(reg.val(View::R64).as_deref(), Some(r"..\..\..\PSdZ\data_swi"));
     }
 
     #[test]
     fn data_in_ista_gets_default_path_and_esys_link() {
         let mut w = world("4.61.30.1");
-        let ista_pack = w.m.ista.as_ref().unwrap().dir.join(r"PSdZ\data\psdzdata");
-        pack(&ista_pack, "4.61.30", true);
-        let mut reg = FakeReg(None);
-        let p = plan(&w.m, &reg).unwrap();
-        assert_eq!(p.steps[0], Step::SetIsta { from: None, to: ISTA_DEFAULT.into() });
+        let ip = ista_pack(&w);
+        pack(&ip, "4.61.30", true);
+        let mut reg = FakeReg::default();
+        let p = plan(&w.m, &reg, None).unwrap();
+        assert_eq!(p.steps[0], Step::SetIsta { view: View::R64, from: None, to: ISTA_DEFAULT.into() });
         assert!(matches!(&p.steps[1], Step::Link { at, .. } if at == &w.m.esys_dir));
         apply(&p, &mut reg, &mut w.state).unwrap();
         assert!(is_link(&w.m.esys_dir));
         assert_eq!(sdp_version(&w.m.esys_dir).as_deref(), Some("4.61.30"));
         undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
-        assert_eq!(reg.0, None);
+        assert_eq!(reg.val(View::R64), None);
         assert!(!w.m.esys_dir.exists());
-        assert!(ista_pack.join(r"swe\swfl\f0.bin").is_file(), "undo must never touch the data");
+        assert!(ip.join(r"swe\swfl\f0.bin").is_file(), "undo must never touch the data");
     }
 
     #[test]
     fn lite_pack_in_c_data_is_moved_aside_not_deleted() {
         let mut w = world("4.61.30.1");
         pack(&w.m.esys_dir, "4.61.30", false);
-        let ista_pack = w.m.ista.as_ref().unwrap().dir.join(r"PSdZ\data\psdzdata");
-        pack(&ista_pack, "4.61.30", true);
-        let mut reg = FakeReg(Some(ISTA_DEFAULT.into()));
-        let p = plan(&w.m, &reg).unwrap();
-        assert_eq!(p.steps.len(), 2, "{:?}", p.steps); // ISTA already right: move aside + link
+        pack(&ista_pack(&w), "4.61.30", true);
+        let mut reg = FakeReg::with(View::R64, Some(ISTA_DEFAULT));
+        let p = plan(&w.m, &reg, None).unwrap();
+        assert_eq!(p.steps.len(), 2, "{:?}", p.steps);
         apply(&p, &mut reg, &mut w.state).unwrap();
         let aside = w.root.join(r"Data\psdzdata_before_share");
         assert!(aside.join("SDP 4.61.30.ver").is_file());
@@ -398,23 +754,24 @@ mod tests {
     #[test]
     fn link_already_there_counts_as_done() {
         let w = world("4.61.30.1");
-        let ista_pack = w.m.ista.as_ref().unwrap().dir.join(r"PSdZ\data\psdzdata");
-        pack(&ista_pack, "4.61.30", true);
+        let ip = ista_pack(&w);
+        pack(&ip, "4.61.30", true);
         fs::create_dir_all(w.root.join("Data")).unwrap();
-        junction::create(&ista_pack, &w.m.esys_dir).unwrap();
-        let reg = FakeReg(Some(ISTA_DEFAULT.into()));
-        let p = plan(&w.m, &reg).unwrap();
+        junction::create(&ip, &w.m.esys_dir).unwrap();
+        let reg = FakeReg::with(View::R64, Some(ISTA_DEFAULT));
+        let p = plan(&w.m, &reg, None).unwrap();
         assert!(p.steps.is_empty(), "{:?}", p.steps);
         assert!(!p.data.link, "the real folder is chosen, not the link");
+        assert_eq!(all_full(&w.m).len(), 1, "one real folder, listed once");
     }
 
     #[test]
     fn no_full_pack_is_an_error_and_version_gap_is_a_note() {
         let w = world("4.62.11.1");
         pack(&w.m.esys_dir, "4.61.30", false);
-        assert!(plan(&w.m, &FakeReg(None)).unwrap_err().contains("No full PSdZData"));
+        assert!(plan(&w.m, &FakeReg::default(), None).unwrap_err().contains("No full PSdZData"));
         pack(&w.m.esys_dir, "4.61.30", true);
-        let p = plan(&w.m, &FakeReg(None)).unwrap();
+        let p = plan(&w.m, &FakeReg::default(), None).unwrap();
         assert!(p.notes.iter().any(|n| n.contains("ISTA is 4.62.11.1 but the PSdZData is 4.61.30")));
     }
 
@@ -422,11 +779,108 @@ mod tests {
     fn no_esys_no_link() {
         let mut w = world("4.61.30.1");
         w.m.esys_installed = false;
-        let ista_pack = w.m.ista.as_ref().unwrap().dir.join(r"PSdZ\data\psdzdata");
-        pack(&ista_pack, "4.61.30", true);
-        let p = plan(&w.m, &FakeReg(Some(ISTA_DEFAULT.into()))).unwrap();
+        pack(&ista_pack(&w), "4.61.30", true);
+        let p = plan(&w.m, &FakeReg::with(View::R64, Some(ISTA_DEFAULT)), None).unwrap();
         assert!(p.steps.is_empty());
         assert!(p.notes.iter().any(|n| n.contains("E-Sys not found")));
+    }
+
+    #[test]
+    fn picked_folder_wins_and_parent_or_lite_are_handled() {
+        let w = world("4.61.30.1");
+        pack(&w.m.esys_dir, "4.63.11", true);
+        let other = w.root.join(r"D\BMW\psdzdata");
+        pack(&other, "4.61.30", true);
+        let reg = FakeReg::with(View::R64, None);
+        // Picking the folder that holds psdzdata works too.
+        let p = plan(&w.m, &reg, Some(&w.root.join(r"D\BMW"))).unwrap();
+        assert_eq!(p.data.version.as_deref(), Some("4.61.30"));
+        assert!(matches!(&p.steps[0], Step::SetIsta { to, .. } if to == &w.root.join(r"D\BMW").to_string_lossy()));
+        assert!(p.notes.iter().any(|n| n.contains("E-Sys keeps its own full copy")));
+        let lite = w.root.join(r"L\psdzdata");
+        pack(&lite, "4.61.30", false);
+        assert!(plan(&w.m, &reg, Some(&lite)).unwrap_err().contains("lite"));
+        assert!(plan(&w.m, &reg, Some(&w.root.join("nothing"))).unwrap_err().contains("not a PSdZData folder"));
+    }
+
+    #[test]
+    fn folder_not_named_psdzdata_gets_a_psdzdata_link_for_ista() {
+        let mut w = world("4.61.30.1");
+        w.m.esys_installed = false; // the link is made for ISTA even without E-Sys
+        let odd = w.root.join(r"D\psdzdata 4.61.30");
+        pack(&odd, "4.61.30", true);
+        let mut reg = FakeReg::with(View::R64, Some(r"..\..\..\PSdZ\data_swi"));
+        let p = plan(&w.m, &reg, Some(&odd)).unwrap();
+        let want = w.root.join("Data").to_string_lossy().into_owned();
+        assert!(matches!(&p.steps[0], Step::SetIsta { to, .. } if to == &want));
+        assert!(matches!(&p.steps[1], Step::Link { at, .. } if at == &w.m.esys_dir));
+        apply(&p, &mut reg, &mut w.state).unwrap();
+        assert!(w.root.join(r"Data\psdzdata\mainseries").is_dir());
+        // ...but never over another full pack in C:\Data\psdzdata.
+        let w2 = world("4.61.30.1");
+        pack(&w2.m.esys_dir, "4.63.11", true);
+        let odd2 = w2.root.join(r"D\pack");
+        pack(&odd2, "4.61.30", true);
+        assert!(plan(&w2.m, &FakeReg::default(), Some(&odd2)).unwrap_err().contains("Rename"));
+    }
+
+    const REG16: &str = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\BMWGroup\\ISPI\\Rheingold]\r\n\"BMW.Rheingold.OperationalMode\"=\"ISTA_PLUS\"\r\n\"BMW.Rheingold.Programming.PsdzDataPath\"=\"..\\\\..\\\\..\\\\PSdZ\\\\data_swi\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Other]\r\n\"BMW.Rheingold.Programming.PsdzDataPath\"=\"leave me\"\r\n";
+
+    #[test]
+    fn reg_text_fix_only_touches_the_rheingold_value() {
+        let (old, new) = fix_reg_text(REG16, r"C:\Data").unwrap();
+        assert_eq!(old, r"..\..\..\PSdZ\data_swi");
+        assert!(new.contains("\"BMW.Rheingold.Programming.PsdzDataPath\"=\"C:\\\\Data\"\r\n"));
+        assert!(new.contains("\"leave me\""), "other keys stay");
+        assert!(new.contains("ISTA_PLUS"));
+        assert_eq!(new.len(), REG16.len() - r"..\\..\\..\\PSdZ\\data_swi".len() + r"C:\\Data".len());
+        assert!(fix_reg_text(&new, r"C:\Data").is_none(), "already right = no change");
+        let wow = REG16.replace(r"\SOFTWARE\BMWGroup", r"\SOFTWARE\WOW6432Node\BMWGroup");
+        assert!(fix_reg_text(&wow, r"C:\Data").is_some(), "32-bit view section too");
+        let del = REG16.replace("[HKEY_LOCAL_MACHINE\\SOFTWARE\\BMWGroup", "[-HKEY_LOCAL_MACHINE\\SOFTWARE\\BMWGroup");
+        assert!(fix_reg_text(&del, r"C:\Data").is_none(), "a delete-key section is left alone");
+    }
+
+    #[test]
+    fn reg_files_utf16_and_ansi_round_trip_and_undo() {
+        let mut w = world("4.61.30.1");
+        pack(&ista_pack(&w), "4.61.30", true);
+        let u16file = w.root.join("ista settings.reg");
+        fs::write(&u16file, encode(REG16, Enc::Utf16)).unwrap();
+        let ansi = w.root.join("old.reg");
+        let ansi_text = REG16.replace("Windows Registry Editor Version 5.00", "REGEDIT4\r\n; caf\u{e9}");
+        let ansi_bytes = encode(&ansi_text, Enc::Latin1);
+        assert!(std::str::from_utf8(&ansi_bytes).is_err(), "really not UTF-8");
+        fs::write(&ansi, &ansi_bytes).unwrap();
+        let found = find_files(&[(w.root.clone(), 1)], &["reg"], 10_000);
+        assert_eq!(found.len(), 2, "{found:?}");
+        w.m.reg_files = found;
+        let mut reg = FakeReg::with(View::R64, Some(ISTA_DEFAULT));
+        let p = plan(&w.m, &reg, None).unwrap();
+        assert_eq!(p.steps.iter().filter(|s| matches!(s, Step::FixRegFile { .. })).count(), 2, "{:?}", p.steps);
+        apply(&p, &mut reg, &mut w.state).unwrap();
+        let (t16, e16) = read_reg_file(&u16file).unwrap();
+        assert_eq!(e16, Enc::Utf16);
+        assert!(t16.contains(r#""BMW.Rheingold.Programming.PsdzDataPath"="..\\..\\..\\PSdZ\\data""#));
+        let (ta, ea) = read_reg_file(&ansi).unwrap();
+        assert_eq!(ea, Enc::Latin1);
+        assert!(ta.contains("caf\u{e9}") && ta.contains(r#"PSdZ\\data""#));
+        assert!(w.root.join("ista settings.reg.before_share").is_file());
+        undo(&mut reg, &mut w.state, &w.m.esys_dir).unwrap();
+        assert_eq!(fs::read(&u16file).unwrap(), encode(REG16, Enc::Utf16));
+        assert_eq!(fs::read(&ansi).unwrap(), ansi_bytes);
+        assert!(!w.root.join("ista settings.reg.before_share").exists());
+    }
+
+    #[test]
+    fn scripts_are_reported_not_edited() {
+        let mut w = world("4.61.30.1");
+        pack(&ista_pack(&w), "4.61.30", true);
+        let bat = w.root.join("start ista.bat");
+        fs::write(&bat, format!("reg add HKLM\\SOFTWARE\\BMWGroup\\ISPI\\Rheingold /v {VALUE} /d x /f\r\n")).unwrap();
+        w.m.scripts = find_files(&[(w.root.clone(), 0)], &["bat", "cmd", "ps1"], 1000);
+        let p = plan(&w.m, &FakeReg::with(View::R64, Some(ISTA_DEFAULT)), None).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("start ista.bat")));
     }
 
     #[test]
@@ -434,18 +888,30 @@ mod tests {
         let w = world("4.61.30.1");
         let victim = w.root.join("victim");
         fs::create_dir_all(&victim).unwrap();
-        let mut reg = FakeReg(Some("keep".into()));
+        let mut reg = FakeReg::with(View::R64, Some("keep"));
         for bad in [
-            format!("reg\t=x\nmoved\t{}\t{}\n", victim.display(), w.root.join("stolen").display()),
+            format!("reg\t64\t=x\nmoved\t{}\t{}\n", victim.display(), w.root.join("stolen").display()),
             format!("link\t{}\n", victim.display()),
             format!("moved\t{}\t{}\n", w.m.esys_dir.display(), w.root.join(r"Data\psdzdata_before_share_x").display()),
             format!("moved\t{}\t{}\n", w.m.esys_dir.display(), w.root.join(r"Other\psdzdata_before_share").display()),
+            format!("regfile\t{}\t{}\n", w.root.join("a.reg").display(), w.root.join("evil.reg").display()),
+            format!("regfile\t{}\t{}\n", w.root.join("a.exe").display(), w.root.join("a.exe.before_share").display()),
+            "reg\t16\t=x\n".to_string(),
             "run\tcalc.exe\n".to_string(),
         ] {
             let mut st = Mem(Some(bad.clone()));
             assert!(undo(&mut reg, &mut st, &w.m.esys_dir).is_err(), "accepted: {bad}");
-            assert_eq!(reg.0.as_deref(), Some("keep"), "reg touched by: {bad}");
+            assert_eq!(reg.val(View::R64).as_deref(), Some("keep"), "reg touched by: {bad}");
             assert!(victim.is_dir() && st.0.is_some());
         }
+    }
+
+    #[test]
+    fn old_1_0_record_still_undoes() {
+        let w = world("4.61.30.1");
+        let mut reg = FakeReg::with(View::R64, Some("new"));
+        let mut st = Mem(Some("reg\t=old\n".into()));
+        undo(&mut reg, &mut st, &w.m.esys_dir).unwrap();
+        assert_eq!(reg.val(View::R64).as_deref(), Some("old"));
     }
 }
