@@ -90,13 +90,24 @@ fn drives() -> Vec<PathBuf> {
         .collect()
 }
 
+/// E-Sys folders are often named by version ("E-Sys 24.06"): any folder here holding E-Sys.exe or E-Sys.bat counts.
+fn has_esys(root: &std::path::Path) -> bool {
+    std::fs::read_dir(root).map(|rd| {
+        rd.flatten().any(|e| {
+            let p = e.path();
+            e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("e-sys")
+                && (p.join("E-Sys.exe").is_file() || p.join("E-Sys.bat").is_file())
+        })
+    }).unwrap_or(false)
+}
+
 fn machine() -> Machine {
     if let Some(s) = sandbox() {
-        let esys_installed = s.join(r"EC-Apps\ESG\E-Sys").is_dir();
+        let esys_installed = has_esys(&s.join(r"EC-Apps\ESG"));
         return Machine { ista: find_ista(), esys_dir: s.join(r"Data\psdzdata"), esys_installed, extra: vec![] };
     }
     let drives = drives();
-    let esys_installed = drives.iter().any(|d| d.join(r"EC-Apps\ESG\E-Sys").is_dir());
+    let esys_installed = drives.iter().any(|d| has_esys(&d.join(r"EC-Apps\ESG")) || has_esys(&d.join("EC-Apps")));
     let mut extra = vec![PathBuf::from(r"C:\EC-Apps\ESG\Data\psdzdata")];
     extra.extend(drives.iter().filter(|d| !d.starts_with("C:")).map(|d| d.join(r"Data\psdzdata")));
     Machine { ista: find_ista(), esys_dir: PathBuf::from(r"C:\Data\psdzdata"), esys_installed, extra }
@@ -216,7 +227,11 @@ fn run(args: &[String]) -> Result<(), String> {
         println!("Note: {n}");
     }
     if p.steps.is_empty() {
-        println!("\nNothing to change: E-Sys and ISTA already use this PSdZData.");
+        if m.ista.is_none() {
+            println!("\nISTA is not installed on this PC, so there is nothing to do. Run this tool on the PC that has ISTA.");
+        } else {
+            println!("\nNothing to change: ISTA already reads this PSdZData{}.", if m.esys_installed { ", and so does E-Sys" } else { "" });
+        }
         return Ok(());
     }
     println!("\nThe tool will:");

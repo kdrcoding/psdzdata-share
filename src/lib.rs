@@ -159,8 +159,6 @@ pub fn plan(m: &Machine, reg: &dyn Reg) -> Result<Plan, String> {
                 ));
             }
         }
-    } else {
-        notes.push("ISTA not found: nothing to change for ISTA.".into());
     }
 
     let esys = &m.esys_dir;
