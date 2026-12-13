@@ -1,6 +1,6 @@
 [package]
 name = "psdzdata-share"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "One PSdZData for E-Sys and ISTA on the same Windows PC"
 license = "MIT"
@@ -13,6 +13,7 @@ test = false
 [dependencies]
 junction = "1"
 winreg = "0.55"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [build-dependencies]
 embed-manifest = "1.4"

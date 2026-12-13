@@ -76,8 +76,18 @@ fn find_ista() -> Option<Ista> {
     Some(Ista { dir, version: ista_value("ProductVersion") })
 }
 
+/// Fixed (internal) drives only: a USB stick is never picked as flash data on its own.
 fn drives() -> Vec<PathBuf> {
-    (b'C'..=b'Z').map(|c| PathBuf::from(format!("{}:\\", c as char))).filter(|p| p.is_dir()).collect()
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    (b'C'..=b'Z')
+        .map(|c| PathBuf::from(format!("{}:\\", c as char)))
+        .filter(|p| {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+        })
+        .collect()
 }
 
 fn machine() -> Machine {
@@ -92,12 +102,29 @@ fn machine() -> Machine {
     Machine { ista: find_ista(), esys_dir: PathBuf::from(r"C:\Data\psdzdata"), esys_installed, extra }
 }
 
-fn state_file() -> PathBuf {
-    if let Some(s) = sandbox() {
-        return s.join("undo.txt");
+const STATE_KEY: &str = r"SOFTWARE\PSdZData Share";
+
+/// The undo record, in HKLM: only administrators can write it (a file in ProgramData could be planted).
+struct RegState;
+
+impl State for RegState {
+    fn load(&self) -> io::Result<Option<String>> {
+        match hive().open_subkey_with_flags(STATE_KEY, KEY_READ | KEY_WOW64_64KEY).and_then(|k| k.get_value::<String, _>("Undo")) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if missing(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
-    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("PSdZData Share").join("undo.txt")
+    fn save(&mut self, text: &str) -> io::Result<()> {
+        let (k, _) = hive().create_subkey_with_flags(STATE_KEY, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)?;
+        k.set_value("Undo", &text.to_string())
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        match hive().delete_subkey_with_flags(STATE_KEY, KEY_WOW64_64KEY) {
+            Err(e) if missing(&e) => Ok(()),
+            r => r,
+        }
+    }
 }
 
 fn running() -> Vec<String> {
@@ -139,10 +166,11 @@ fn ask(question: &str) -> bool {
 fn run(args: &[String]) -> Result<(), String> {
     let yes = args.iter().any(|a| a == "--yes");
     let mut reg = RealReg::pick();
-    let state = state_file();
+    let mut state = RegState;
+    let has_state = state.load().map(|s| s.is_some()).unwrap_or(false);
 
     let mut undo_now = args.iter().any(|a| a == "--undo");
-    if !undo_now && !yes && state.exists() {
+    if !undo_now && !yes && has_state {
         print!("This tool changed this PC before. Type U and press Enter to put it back, or just press Enter to check again: ");
         io::stdout().flush().ok();
         let mut line = String::new();
@@ -151,7 +179,7 @@ fn run(args: &[String]) -> Result<(), String> {
         println!();
     }
     if undo_now {
-        if !state.exists() {
+        if !has_state {
             return Err("Nothing to undo: this tool has not changed anything on this PC.".into());
         }
         let busy = running();
@@ -161,7 +189,7 @@ fn run(args: &[String]) -> Result<(), String> {
         if !yes && !ask("Put ISTA and E-Sys back as they were? Type Y and press Enter:") {
             return Err("Nothing changed.".into());
         }
-        for line in undo(&mut reg, &state).map_err(|e| format!("Undo stopped: {e}"))? {
+        for line in undo(&mut reg, &mut state, &machine().esys_dir).map_err(|e| format!("Undo stopped: {e}"))? {
             println!("  done: {line}");
         }
         println!("\nAll back as before.");
@@ -206,7 +234,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if !yes && !ask("\nDo it? Type Y and press Enter:") {
         return Err("Nothing changed.".into());
     }
-    apply(&p, &mut reg, &state).map_err(|e| format!("Stopped: {e}. Run with --undo to put back what was done."))?;
+    apply(&p, &mut reg, &mut state).map_err(|e| format!("Stopped: {e}. Run with --undo to put back what was done."))?;
     println!("\nDone. Start ISTA, then check Administration > Programming data.");
     Ok(())
 }
